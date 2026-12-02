@@ -21,9 +21,11 @@ Parceiro M2M  ──(HMAC /api/v1/webhooks/*)──▶ Crypto-Gateway (:8080)
 ### Roteamento (Modo Híbrido vs. Estrito)
 
 - **Padrão (`HMAC_PROTECT_ALL=false`):**
-  - `/api/v1/webhooks/`: exige `X-Timestamp` e `X-Signature` (**HMAC-SHA256**), além de Rate Limit e Métricas. Ideal para webhooks e integrações serviço-a-serviço (M2M), onde o segredo nunca é exposto ao navegador.
-  - `/api/`: aplica Métricas/Logs e Rate Limit, encaminhando requisições e preflights `OPTIONS` (CORS) para o upstream validar JWT do usuário final.
-- **Modo estrito (`HMAC_PROTECT_ALL=true`):** exige HMAC-SHA256 em **todas** as rotas sob `/api/`.
+  - `POST /api/v1/webhooks/mercadopago`: ignora o HMAC interno do gateway e encaminha body bruto, `x-signature` e `x-request-id` intactos para validação no Spring Boot (mantendo Métricas e Rate Limit).
+  - `/api/v1/webhooks/`: exige `X-Timestamp` e `X-Signature` (**HMAC-SHA256**), além de Rate Limit e Métricas. Ideal para webhooks internos e integrações M2M.
+  - `POST /api/v1/reservations` e `POST /api/v1/reservations/{id}/checkout`: aplicam um escopo dedicado de Rate Limit mais restritivo (`BOOKING_RATE_LIMIT_REQUESTS` / `BOOKING_RATE_LIMIT_WINDOW`), preservando `Idempotency-Key` e `X-Request-ID`.
+  - `/api/`: aplica Métricas/Logs e Rate Limit geral, encaminhando requisições e preflights `OPTIONS` (CORS) para o upstream validar JWT do usuário final.
+- **Modo estrito (`HMAC_PROTECT_ALL=true`):** exige HMAC-SHA256 em **todas** as rotas sob `/api/` (exceto `POST /api/v1/webhooks/mercadopago`).
 - **`/health` e `/metrics`:** endpoints operacionais do próprio gateway (fora do proxy).
 
 ---
@@ -44,8 +46,11 @@ Definidas e validadas em [`internal/config/config.go`](internal/config/config.go
 | `HMAC_PROTECT_ALL` | Se `true`, exige HMAC também em `/api/` além de `/api/v1/webhooks/` | `false` |
 | `AES_KEY` | Chave AES opcional (`16`, `24` ou `32` bytes) para `DecryptAESGCM` | vazio |
 | `STRIP_PREFIX` | Prefixo removido antes de encaminhar ao upstream (ex.: `/api`) | vazio |
-| `RATE_LIMIT_REQUESTS` | Máximo de requisições por IP na janela | `100` |
-| `RATE_LIMIT_WINDOW` | Duração da janela de rate limit | `1m` |
+| `RATE_LIMIT_REQUESTS` | Máximo de requisições por IP na janela geral | `100` |
+| `RATE_LIMIT_WINDOW` | Duração da janela de rate limit geral | `1m` |
+| `BOOKING_RATE_LIMIT_REQUESTS` | Máximo de requisições por IP em reservas/checkout | `20` |
+| `BOOKING_RATE_LIMIT_WINDOW` | Duração da janela de rate limit de reservas/checkout | `1m` |
+| `CORS_ALLOWED_ORIGINS` | Origens permitidas (separadas por vírgula) que recebem headers CORS em erros `429` e `502` | `http://localhost:5173,http://localhost:3000` |
 | `READ_TIMEOUT` | Timeout de leitura do `http.Server` | `5s` |
 | `WRITE_TIMEOUT` | Timeout de escrita do `http.Server` | `10s` |
 | `IDLE_TIMEOUT` | Timeout de conexões keep-alive | `30s` |
@@ -55,8 +60,8 @@ Definidas e validadas em [`internal/config/config.go`](internal/config/config.go
 ## Como o Rate Limiter se Comporta Sob Carga
 
 1. **Identificação do cliente:** extrai o IP da conexão TCP (`r.RemoteAddr`, removendo a porta efêmera) sem confiar cegamente em `X-Forwarded-For` na borda ([`extractClientIP`](internal/middleware/ratelimit.go)).
-2. **Atomicidade no Redis:** executa um Lua Script (`INCR` + `PEXPIRE` + `PTTL`) em [`internal/storage/redis.go`](internal/storage/redis.go). Como o script roda atomicamente no servidor Redis, múltiplas réplicas do gateway compartilham o contador sem *race condition* e nenhuma chave fica presa sem TTL.
-3. **Respostas:** adiciona `X-RateLimit-Limit` e `X-RateLimit-Remaining` em todas as chamadas; ao exceder, responde `429 Too Many Requests` com `Retry-After` em segundos antes mesmo de acionar HMAC ou proxy.
+2. **Escopos independentes no Redis:** executa um Lua Script (`INCR` + `PEXPIRE` + `PTTL`) em [`internal/storage/redis.go`](internal/storage/redis.go), usando `ratelimit:<ip>` para rotas gerais e `ratelimit:booking:<ip>` para criação de reserva e checkout.
+3. **Respostas com CORS na borda:** adiciona `X-RateLimit-Limit` e `X-RateLimit-Remaining` em todas as chamadas; ao exceder, responde `429 Too Many Requests` com `Retry-After` e cabeçalhos `Access-Control-Allow-Origin` (quando a origem está em `CORS_ALLOWED_ORIGINS`), assim como em respostas `502 Bad Gateway` do proxy.
 4. **Estratégia Fail-Open:** se o Redis oscilar ou ficar indisponível, o erro é logado e a requisição segue para não transformar o rate limiter auxiliar em ponto único de falha.
 
 ---
