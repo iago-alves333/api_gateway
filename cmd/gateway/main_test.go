@@ -160,4 +160,118 @@ func TestBuildMuxRouting(t *testing.T) {
 			t.Fatalf("expected stripped path /v1/attractions, got %q", gotPath)
 		}
 	})
+
+	t.Run("mercadopago webhook bypasses internal HMAC and preserves raw body and signature headers", func(t *testing.T) {
+		rateLimiter, err := middleware.NewRateLimiter(&stubRateLimitStore{remaining: 10}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("NewRateLimiter failed: %v", err)
+		}
+
+		var gotPath, gotBody, gotSig, gotReqID string
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			b, _ := io.ReadAll(r.Body)
+			gotBody = string(b)
+			gotSig = r.Header.Get("x-signature")
+			gotReqID = r.Header.Get("x-request-id")
+			w.WriteHeader(http.StatusOK)
+		})
+
+		mux := buildMux(&config.Config{}, rateLimiter, cryptoAuth, metricsCollector, upstream)
+
+		rawBody := `{"type":"payment","data":{"id":"123456"}}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/mercadopago?data.id=123456&type=payment", strings.NewReader(rawBody))
+		req.RemoteAddr = "10.0.0.5:44321"
+		req.Header.Set("x-signature", "ts=1700000000,v1=abcdef123456")
+		req.Header.Set("x-request-id", "mp-req-42")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("mercadopago webhook: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if gotPath != "/api/v1/webhooks/mercadopago" {
+			t.Fatalf("expected path /api/v1/webhooks/mercadopago, got %q", gotPath)
+		}
+		if gotBody != rawBody {
+			t.Fatalf("expected raw body %q, got %q", rawBody, gotBody)
+		}
+		if gotSig != "ts=1700000000,v1=abcdef123456" {
+			t.Fatalf("expected x-signature preserved, got %q", gotSig)
+		}
+		if gotReqID != "mp-req-42" {
+			t.Fatalf("expected x-request-id preserved, got %q", gotReqID)
+		}
+	})
+
+	t.Run("booking and checkout routes enforce stricter rate limit and echo CORS headers on 429", func(t *testing.T) {
+		store := &keyedRateLimitStore{counts: make(map[string]int64)}
+		rateLimiter, err := middleware.NewRateLimiter(store, 100, time.Minute)
+		if err != nil {
+			t.Fatalf("NewRateLimiter failed: %v", err)
+		}
+		rateLimiter.SetAllowedOrigins([]string{"http://localhost:5173"})
+
+		var gotIdempotencyKey string
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotIdempotencyKey = r.Header.Get("Idempotency-Key")
+			w.WriteHeader(http.StatusCreated)
+		})
+
+		cfg := &config.Config{
+			BookingRateLimitRequests: 2,
+			BookingRateLimitWindow:   time.Minute,
+		}
+		mux := buildMux(cfg, rateLimiter, cryptoAuth, metricsCollector, upstream)
+
+		// 1st call: POST /api/v1/reservations -> allowed
+		req1 := httptest.NewRequest(http.MethodPost, "/api/v1/reservations", strings.NewReader(`{"slotId":"1"}`))
+		req1.RemoteAddr = "192.168.1.10:50000"
+		req1.Header.Set("Idempotency-Key", "idem-1")
+		rec1 := httptest.NewRecorder()
+		mux.ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusCreated {
+			t.Fatalf("1st booking call: expected 201, got %d", rec1.Code)
+		}
+		if gotIdempotencyKey != "idem-1" {
+			t.Fatalf("expected Idempotency-Key preserved, got %q", gotIdempotencyKey)
+		}
+		if rec1.Header().Get("X-RateLimit-Limit") != "2" {
+			t.Fatalf("expected booking X-RateLimit-Limit 2, got %q", rec1.Header().Get("X-RateLimit-Limit"))
+		}
+
+		// 2nd call: POST /api/v1/reservations/abc/checkout -> allowed (shares booking scope)
+		req2 := httptest.NewRequest(http.MethodPost, "/api/v1/reservations/abc/checkout", nil)
+		req2.RemoteAddr = "192.168.1.10:50001"
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusCreated {
+			t.Fatalf("2nd booking/checkout call: expected 201, got %d", rec2.Code)
+		}
+
+		// 3rd call: exceeded -> 429 with CORS header
+		req3 := httptest.NewRequest(http.MethodPost, "/api/v1/reservations", strings.NewReader(`{"slotId":"1"}`))
+		req3.RemoteAddr = "192.168.1.10:50002"
+		req3.Header.Set("Origin", "http://localhost:5173")
+		rec3 := httptest.NewRecorder()
+		mux.ServeHTTP(rec3, req3)
+		if rec3.Code != http.StatusTooManyRequests {
+			t.Fatalf("3rd booking call: expected 429, got %d", rec3.Code)
+		}
+		if rec3.Header().Get("Access-Control-Allow-Origin") != "http://localhost:5173" {
+			t.Fatalf("expected CORS header on 429, got %q", rec3.Header().Get("Access-Control-Allow-Origin"))
+		}
+	})
+}
+
+type keyedRateLimitStore struct {
+	counts map[string]int64
+}
+
+func (s *keyedRateLimitStore) AllowRequest(_ context.Context, key string, limit int64, window time.Duration) (bool, int64, time.Duration, error) {
+	s.counts[key]++
+	if s.counts[key] > limit {
+		return false, 0, window, nil
+	}
+	return true, limit - s.counts[key], window, nil
 }

@@ -44,6 +44,7 @@ func main() {
 		slog.Error("Failed to initialize reverse proxy", "error", err)
 		os.Exit(1)
 	}
+	reverseProxy.SetAllowedOrigins(cfg.CORSAllowedOrigins)
 
 	cryptoAuth, err := middleware.NewCryptoAuth(cfg.HMACSecret, cfg.AESKey, cfg.HMACTolerance)
 	if err != nil {
@@ -56,6 +57,7 @@ func main() {
 		slog.Error("Failed to initialize rate limiter middleware", "error", err)
 		os.Exit(1)
 	}
+	rateLimiter.SetAllowedOrigins(cfg.CORSAllowedOrigins)
 
 	metricsCollector := middleware.NewMetricsCollector()
 	mux := buildMux(cfg, rateLimiter, cryptoAuth, metricsCollector, reverseProxy)
@@ -121,7 +123,7 @@ func buildMux(
 		baseHandler = http.StripPrefix(cfg.StripPrefix, baseHandler)
 	}
 
-	// Cadeia completa para M2M/Webhooks: Observabilidade -> Rate Limit -> Crypto Auth (HMAC) -> Reverse Proxy.
+	// Cadeia completa para M2M/Webhooks internos: Observabilidade -> Rate Limit -> Crypto Auth (HMAC) -> Reverse Proxy.
 	protectedHandler := metricsCollector.Middleware(rateLimiter.Middleware(cryptoAuth.Middleware(baseHandler)))
 
 	// Rotas públicas/SPA aplicam Observabilidade + Rate Limit e delegam autenticação de usuário (JWT/CORS) ao upstream.
@@ -130,7 +132,21 @@ func buildMux(
 		apiHandler = protectedHandler
 	}
 
+	// Rotas críticas de reserva e checkout recebem rate limit mais restritivo por IP.
+	bookingLimit := rateLimiter.MiddlewareWithLimit("booking", cfg.BookingRateLimitRequests, cfg.BookingRateLimitWindow)
+	bookingTarget := baseHandler
+	if cfg.HMACProtectAll {
+		bookingTarget = cryptoAuth.Middleware(baseHandler)
+	}
+	bookingHandler := metricsCollector.Middleware(bookingLimit(bookingTarget))
+
+	// Webhook externo do Mercado Pago carrega assinatura própria (x-signature + x-request-id) validada no Spring Boot.
+	mpWebhookHandler := metricsCollector.Middleware(rateLimiter.Middleware(baseHandler))
+
 	mux.Handle("/api/", apiHandler)
+	mux.Handle("POST /api/v1/reservations", bookingHandler)
+	mux.Handle("POST /api/v1/reservations/{id}/checkout", bookingHandler)
 	mux.Handle("/api/v1/webhooks/", protectedHandler)
+	mux.Handle("POST /api/v1/webhooks/mercadopago", mpWebhookHandler)
 	return mux
 }

@@ -12,9 +12,10 @@ import (
 
 // GatewayProxy encapsula a lógica de Reverse Proxy e roteamento para os serviços de backend (upstreams).
 type GatewayProxy struct {
-	proxy     *httputil.ReverseProxy
-	targetURL *url.URL
-	logger    *slog.Logger
+	proxy          *httputil.ReverseProxy
+	targetURL      *url.URL
+	logger         *slog.Logger
+	allowedOrigins []string
 }
 
 // NewReverseProxy cria e configura uma nova instância de Reverse Proxy apontando para o serviço de destino.
@@ -37,7 +38,12 @@ func NewReverseProxy(targetURL string) (*GatewayProxy, error) {
 		ResponseHeaderTimeout: 10 * time.Second,
 	}
 
-	proxy := &httputil.ReverseProxy{
+	gp := &GatewayProxy{
+		targetURL: target,
+		logger:    logger,
+	}
+
+	gp.proxy = &httputil.ReverseProxy{
 		Transport: transport,
 		Rewrite: func(request *httputil.ProxyRequest) {
 			request.SetURL(target)
@@ -49,6 +55,16 @@ func NewReverseProxy(targetURL string) (*GatewayProxy, error) {
 				"path", request.URL.Path,
 				"error", err,
 			)
+			if origin := request.Header.Get("Origin"); origin != "" {
+				for _, allowed := range gp.allowedOrigins {
+					if allowed == origin || allowed == "*" {
+						writer.Header().Set("Access-Control-Allow-Origin", origin)
+						writer.Header().Set("Access-Control-Allow-Credentials", "true")
+						writer.Header().Add("Vary", "Origin")
+						break
+					}
+				}
+			}
 			writer.Header().Set("Content-Type", "application/json")
 			writer.WriteHeader(http.StatusBadGateway)
 			resp := map[string]string{
@@ -59,11 +75,12 @@ func NewReverseProxy(targetURL string) (*GatewayProxy, error) {
 		},
 	}
 
-	return &GatewayProxy{
-		proxy:     proxy,
-		targetURL: target,
-		logger:    logger,
-	}, nil
+	return gp, nil
+}
+
+// SetAllowedOrigins configura as origens CORS que recebem cabeçalhos de permissão em respostas 502.
+func (p *GatewayProxy) SetAllowedOrigins(origins []string) {
+	p.allowedOrigins = origins
 }
 
 // ServeHTTP implementa a interface http.Handler, permitindo que GatewayProxy seja usado diretamente em rotas e middlewares.
